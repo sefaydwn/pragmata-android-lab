@@ -1,0 +1,151 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      games:
+        description: "Comma-separated title IDs to include in the APK"
+        required: false
+        default: "0400C76024710000"
+        type: string
+      app_id:
+        description: "Android applicationId"
+        required: false
+        default: "dev.bananative.android.pragmata.lab"
+        type: string
+      pack_engine:
+        description: "On-device packer engine ('native' for full APK, 'fake' for fast UI-only build)"
+        required: false
+        default: "native"
+        type: choice
+        options:
+          - native
+          - fake
+      build_lsfg:
+        description: "Include classic LSFG support (GPL-3.0-or-later)"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build ARM64 APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    env:
+      NDK_VERSION: "28.2.13676358"
+      CMAKE_VERSION: "3.22.1"
+      COMPILE_SDK: "36"
+      BUILD_TOOLS: "36.0.0"
+      PACK_WORK: "${{ runner.temp }}/pack-work"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            zsh \
+            perl \
+            curl \
+            git \
+            cmake \
+            ninja-build \
+            unzip \
+            xz-utils
+          # Ensure shasum is available for android/ondevice/build.sh
+          command -v shasum
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install optional fontTools (for nintendo_ext.ttf button glyphs)
+        run: python3 -m pip install --upgrade pip fonttools
+
+      - name: Set up .NET 10 SDK
+        if: ${{ inputs.pack_engine != 'fake' }}
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Set up Android SDK & NDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "platforms;android-${COMPILE_SDK}" \
+            "build-tools;${BUILD_TOOLS}" \
+            "ndk;${NDK_VERSION}" \
+            "cmake;${CMAKE_VERSION}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$SDK_ROOT/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "PATH=$SDK_ROOT/cmake/${CMAKE_VERSION}/bin:$PATH" >> "$GITHUB_ENV"
+
+      - name: Build on-device packer stage (native)
+        if: ${{ inputs.pack_engine != 'fake' }}
+        run: |
+          mkdir -p "$PACK_WORK"
+          zsh android/ondevice/build.sh "$PACK_WORK"
+          echo "NX_PACK_STAGE=$PACK_WORK/stage" >> "$GITHUB_ENV"
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Build APK
+        working-directory: android/app
+        run: |
+          chmod +x gradlew
+          GAMES="${{ inputs.games || '0400C76024710000' }}"
+          APP_ID="${{ inputs.app_id || 'dev.bananative.android.pragmata.lab' }}"
+          PACK_ENGINE="${{ inputs.pack_engine || 'native' }}"
+          BUILD_LSFG="${{ inputs.build_lsfg }}"
+          if [ -z "$BUILD_LSFG" ]; then BUILD_LSFG="true"; fi
+
+          GRADLE_ARGS=(
+            "-PnxGames=${GAMES}"
+            "-PnxPlay=false"
+            "-PnxLive=false"
+            "-PnxAppId=${APP_ID}"
+            "-PnxFsr4Npu=false"
+            "-PnxLsfg=${BUILD_LSFG}"
+            "-PnxPython=$(which python3)"
+            "--no-daemon"
+          )
+
+          if [ "$PACK_ENGINE" = "fake" ]; then
+            GRADLE_ARGS+=("-PnxPackEngine=fake")
+          else
+            GRADLE_ARGS+=("-PnxPackStage=${NX_PACK_STAGE}")
+          fi
+
+          ./gradlew "${GRADLE_ARGS[@]}" apk
+          ls -lh out/*.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pragmata-android-lab-apk
+          path: android/app/out/*.apk
+          if-no-files-found: error
+          retention-days: 30
