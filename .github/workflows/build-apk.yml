@@ -42,7 +42,6 @@ jobs:
       CMAKE_VERSION: "3.22.1"
       COMPILE_SDK: "36"
       BUILD_TOOLS: "36.0.0"
-      PACK_WORK: "${{ runner.temp }}/pack-work"
 
     steps:
       - name: Checkout repository
@@ -103,6 +102,7 @@ jobs:
       - name: Build on-device packer stage (native)
         if: ${{ inputs.pack_engine != 'fake' }}
         run: |
+          PACK_WORK="${RUNNER_TEMP}/pack-work"
           mkdir -p "$PACK_WORK"
           zsh android/ondevice/build.sh "$PACK_WORK"
           echo "NX_PACK_STAGE=$PACK_WORK/stage" >> "$GITHUB_ENV"
